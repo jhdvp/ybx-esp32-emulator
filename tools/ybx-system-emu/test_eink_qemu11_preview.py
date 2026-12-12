@@ -68,6 +68,14 @@ class PreviewV11Tests(unittest.TestCase):
             with self.subTest(host=host, port=port), self.assertRaises(ValueError):
                 bridge.require_loopback(host, port)
 
+    def test_browser_click_uses_short_tap_not_qemu_long_press(self):
+        # With -icount shift=0, 170 ms host press was interpreted by the
+        # actual Stock guest as a long press, opening Uninstall YBX.
+        # A 60 ms touch opened its regular catalog/Wi-Fi workflow instead.
+        self.assertIn('duration_ms:60', bridge.INDEX)
+        self.assertNotIn('duration_ms:170', bridge.INDEX)
+        self.assertIn('Short 60 ms taps', bridge.INDEX)
+
     def test_touch_coordinates_scaled_and_release_always_sent(self):
         qmp = bridge.QMP()
         qmp.call = Mock(return_value={})
@@ -82,6 +90,35 @@ class PreviewV11Tests(unittest.TestCase):
         self.assertEqual(events[1]['data']['value'], round(32767 * 400 / 799))
         self.assertTrue(events[2]['data']['down'])
         self.assertFalse(qmp.call.call_args_list[-1].args[1]['events'][0]['data']['down'])
+
+    def test_tap_keeps_other_qmp_requests_out_until_release(self):
+        qmp = bridge.QMP()
+        attempted = []
+
+        def competing_request():
+            # A different HTTP handler must not own the QMP channel mid-tap.
+            if qmp.lock.acquire(blocking=False):
+                try:
+                    attempted.append('interleaved')
+                finally:
+                    qmp.lock.release()
+            else:
+                attempted.append('blocked')
+
+        def check_during_hold(_):
+            worker = threading.Thread(target=competing_request)
+            worker.start()
+            worker.join(timeout=2)
+            self.assertFalse(worker.is_alive())
+            raise InterruptedError('cancelled tap')
+
+        qmp.call = Mock(return_value={})
+        with patch.object(bridge.time, 'sleep', side_effect=check_during_hold):
+            with self.assertRaises(InterruptedError):
+                qmp.tap(180, 235, 60)
+        self.assertEqual(attempted, ['blocked'])
+        self.assertEqual([c.args[1]['events'][-1]['data']['down']
+                          for c in qmp.call.call_args_list], [True, False])
 
     def test_touch_rejects_out_of_bounds_and_extreme_durations(self):
         qmp = bridge.QMP()
