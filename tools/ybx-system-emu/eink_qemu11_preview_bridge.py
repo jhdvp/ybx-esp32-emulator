@@ -86,13 +86,17 @@ class QMP:
                    'value': round(32767 * value / limit)}}
                   for axis, value, limit in [('x', x, PANEL_WIDTH - 1),
                                              ('y', y, PANEL_HEIGHT - 1)]]
-        self.call('input-send-event', {'events': events +
-                  [{'type': 'btn', 'data': {'button': 'left', 'down': True}}]})
-        try:
-            time.sleep(duration_ms / 1000)
-        finally:
-            self.call('input-send-event', {'events': [
-                {'type': 'btn', 'data': {'button': 'left', 'down': False}}]})
+        # Keep one contact atomic. The threaded HTTP bridge can otherwise
+        # run screendump, system_reset or another tap between down and up.
+        # call() uses this same RLock; always release even on interrupted sleep.
+        with self.lock:
+            self.call('input-send-event', {'events': events +
+                      [{'type': 'btn', 'data': {'button': 'left', 'down': True}}]})
+            try:
+                time.sleep(duration_ms / 1000)
+            finally:
+                self.call('input-send-event', {'events': [
+                    {'type': 'btn', 'data': {'button': 'left', 'down': False}}]})
 
 
 INDEX = '''<!doctype html><html lang="en"><meta charset="utf-8">

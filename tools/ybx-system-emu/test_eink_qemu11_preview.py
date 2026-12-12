@@ -91,6 +91,35 @@ class PreviewV11Tests(unittest.TestCase):
         self.assertTrue(events[2]['data']['down'])
         self.assertFalse(qmp.call.call_args_list[-1].args[1]['events'][0]['data']['down'])
 
+    def test_tap_keeps_other_qmp_requests_out_until_release(self):
+        qmp = bridge.QMP()
+        attempted = []
+
+        def competing_request():
+            # A different HTTP handler must not own the QMP channel mid-tap.
+            if qmp.lock.acquire(blocking=False):
+                try:
+                    attempted.append('interleaved')
+                finally:
+                    qmp.lock.release()
+            else:
+                attempted.append('blocked')
+
+        def check_during_hold(_):
+            worker = threading.Thread(target=competing_request)
+            worker.start()
+            worker.join(timeout=2)
+            self.assertFalse(worker.is_alive())
+            raise InterruptedError('cancelled tap')
+
+        qmp.call = Mock(return_value={})
+        with patch.object(bridge.time, 'sleep', side_effect=check_during_hold):
+            with self.assertRaises(InterruptedError):
+                qmp.tap(180, 235, 60)
+        self.assertEqual(attempted, ['blocked'])
+        self.assertEqual([c.args[1]['events'][-1]['data']['down']
+                          for c in qmp.call.call_args_list], [True, False])
+
     def test_touch_rejects_out_of_bounds_and_extreme_durations(self):
         qmp = bridge.QMP()
         qmp.call = Mock()
