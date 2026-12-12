@@ -45,24 +45,15 @@ def read_ledger(path: Path) -> dict:
         return {}
 
 
-def guest_round_trip_valid(ledger: dict, quote: str,
-                           *, required_progress_puts: int = 1,
-                           require_clipping_put: bool = True) -> bool:
-    """True only when *guest-originated HTTP* and retained data prove E2E.
-
-    Fake server unit probes do not satisfy this: use a fresh evidence ledger
-    containing only guest traffic for the current run.
-    """
-    events = ledger.get("requests")
-    if not isinstance(events, list):
-        return False
+def _cycle_valid(events: list[dict], *, require_clipping_put: bool) -> bool:
+    """One sync needs two Clippings reads and its own successful progress write."""
     clips = [e for e in events if e.get("kind", "").startswith("clippings")
              and "/api/v1/clippings/" in e.get("path", "")]
     good_gets = [e for e in clips if e.get("kind") == "clippings"
                  and e.get("method") == "GET" and e.get("status") == 200]
     good_puts = [e for e in clips if e.get("kind") == "clippings-put"
                  and e.get("method") == "PUT" and e.get("status") == 200]
-    if not good_gets or (require_clipping_put and not good_puts):
+    if len(good_gets) < 2 or (require_clipping_put and not good_puts):
         return False
     if any(e.get("status") != 200 for e in clips):
         return False
@@ -74,11 +65,31 @@ def guest_round_trip_valid(ledger: dict, quote: str,
             return False
         if not any(e is g for e in events[put_at+1:] for g in good_gets):
             return False
-    progress_puts = [e for e in events if e.get("kind") == "progress-put"
-                     and e.get("method") == "PUT" and e.get("status") == 200]
-    if len(progress_puts) < required_progress_puts:
+    return any(e.get("kind") == "progress-put" and e.get("method") == "PUT"
+               and e.get("status") == 200 for e in events)
+
+
+def guest_round_trip_valid(ledger: dict, quote: str,
+                           *, required_progress_puts: int = 1,
+                           require_clipping_put: bool = True,
+                           retry_start: int | None = None) -> bool:
+    """Verify a fresh guest ledger, splitting the two cycles at the retry tap.
+
+    Extra pages or progress writes in the first cycle cannot prove a second
+    exchange. The boundary counts all ledger rows, including fixture probes.
+    """
+    events = ledger.get("requests")
+    if not isinstance(events, list):
         return False
-    if len(good_gets) < 2 * required_progress_puts:
+    if required_progress_puts == 2:
+        if type(retry_start) is not int or not 0 < retry_start < len(events):
+            return False
+        if not _cycle_valid(events[retry_start:], require_clipping_put=False):
+            return False
+        events = events[:retry_start]
+    elif required_progress_puts != 1 or retry_start is not None:
+        return False
+    if not _cycle_valid(events, require_clipping_put=require_clipping_put):
         return False
     histories = ledger.get("remote_clippings") or {}
     if not isinstance(histories, dict):
@@ -111,6 +122,7 @@ class StockClippingsGuest:
         self.quote = quote
         self.delay = tap_delay
         self._sync_baseline = 0
+        self._sync_start = 0
 
     def get(self, path: str) -> bytes:
         """Fetch raw bytes from an HTTP endpoint on the guest preview server."""
@@ -337,12 +349,14 @@ class StockClippingsGuest:
         self.wait_screen("created", timeout_s=12)
         self.capture("05-clipping-verified-in-menu")
 
-    def _guest_sync_request_count(self) -> int:
+    def _guest_sync_request_count(self, events: list[dict] | None = None) -> int:
         """Count only actual firmware-originated requests, not fixture probes."""
+        if events is None:
+            events = read_ledger(self.evidence).get("requests", [])
         return sum(
             e.get("kind") in ("clippings", "clippings-put", "progress-put")
             and e.get("status") not in (None, 0)
-            for e in read_ledger(self.evidence).get("requests", [])
+            for e in events
         )
 
     def _guest_sync_request_seen(self) -> bool:
@@ -391,7 +405,10 @@ class StockClippingsGuest:
             self.tap(PAGE_MORE_COORDS, f"More page down {attempt + 1}")
         self.wait_screen("sync", timeout_s=12)
         self.capture("10-more-with-sync" if retry else "06-more-with-sync")
-        self._sync_baseline = self._guest_sync_request_count()
+        # Use one snapshot for the raw ledger offset and filtered traffic count.
+        events = read_ledger(self.evidence).get("requests", [])
+        self._sync_start = len(events)
+        self._sync_baseline = self._guest_sync_request_count(events)
         self.tap(SYNC_PROGRESS_COORDS, "Sync Progress")
         # A configured radio may skip Wi-Fi selection entirely; do not tap
         # arbitrary coordinates unless the real AP picker is visible.
@@ -445,7 +462,7 @@ class StockClippingsGuest:
             self.sync_clippings(retry=True)
             last = self.wait_for(
                 lambda d: guest_round_trip_valid(
-                    d, self.quote, required_progress_puts=2),
+                    d, self.quote, required_progress_puts=2, retry_start=self._sync_start),
                 "second synchronization after guest reboot",
             )
             after_count = sum(e.get("kind") == "clippings-put"

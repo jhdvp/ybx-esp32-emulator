@@ -56,19 +56,62 @@ class StockGuestVerdictTests(unittest.TestCase):
         self.assertFalse(guest_round_trip_valid(data,"different"))
 
     def test_repeated_second_sync_requires_two_complete_read_cycles(self):
-        data=fixture_events()
+        data = fixture_events()
+        events = data["requests"]
+        start = len(events)
+        events.extend([events[0].copy(), events[2].copy(), events[-1].copy()])
         self.assertFalse(guest_round_trip_valid(
-            data,"different",required_progress_puts=2))
-        data["requests"] += [
-            {"method":"GET","path":"/kosync/api/v1/clippings/"+"a"*32,
-             "status":200,"kind":"clippings"},
-            {"method":"GET","path":"/kosync/api/v1/clippings/"+"a"*32,
-             "status":200,"kind":"clippings"},
-            {"method":"PUT","path":"/kosync/syncs/progress",
-             "status":200,"kind":"progress-put"},
-        ]
+            data, "different", required_progress_puts=2))
         self.assertTrue(guest_round_trip_valid(
-            data,"different",required_progress_puts=2))
+            data, "different", required_progress_puts=2, retry_start=start))
+        events[-1]["status"] = 500
+        self.assertFalse(guest_round_trip_valid(
+            data, "different", required_progress_puts=2, retry_start=start))
+
+    def test_run_checks_new_gets_and_progress_since_the_retry_tap(self):
+        from unittest.mock import patch
+        for gets, puts in ((0, 1), (1, 1), (2, 0), (2, 1)):
+            with self.subTest(gets=gets, puts=puts), tempfile.TemporaryDirectory() as work:
+                p = Path(work)
+                guest = StockClippingsGuest(
+                    preview_port=8896, qmp_port=8897,
+                    evidence=p / "ledger.json", out=p / "screens")
+                ledger = fixture_events()
+                events = ledger["requests"]
+                get, put = events[0], events[-1]
+
+                def capture(name):
+                    if name == "10-more-with-sync":
+                        # Late first-cycle requests appear just before the retry.
+                        # Totals alone now cover both cycles even if the retry fails.
+                        events.extend([get, put, {"kind": "health", "status": 200}])
+                        guest.evidence.write_text(json.dumps(ledger))
+
+                def tap(where, label):
+                    self.assertEqual(label, "Sync Progress")
+                    if guest.evidence.exists():
+                        events.extend([get] * gets + [put] * puts)
+                    guest.evidence.write_text(json.dumps(ledger))
+
+                guest.get = lambda path: json.dumps({
+                    "firmware_model": "original X4 Pro, external 11.1.2 QEMU",
+                    "experimental": True,
+                }).encode()
+                guest.qmp.call = lambda command: self.assertEqual(command, "system_reset")
+                guest.open_reader_from_home = lambda **kwargs: None
+                guest.create_clipping = guest.open_more = lambda: None
+                guest.screen_is = lambda name: name == "sync"
+                guest.capture, guest.tap = capture, tap
+                with patch("run_stock1614_clippings_guest.time.sleep"), \
+                     patch("run_stock1614_clippings_guest.time.monotonic", side_effect=range(100)):
+                    if gets == 2 and puts == 1:
+                        result = guest.run()
+                        self.assertEqual(result["clippings_puts"], 1)
+                        self.assertEqual(result["remote_revisions"], {"a" * 32: [1]})
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "second synchronization"):
+                            guest.run()
+                        self.assertFalse((guest.out / "verified-result.json").exists())
 
     def test_wifi_stall_is_not_reported_as_success(self):
         with tempfile.TemporaryDirectory() as work:
