@@ -1,4 +1,5 @@
 """Authoritative guest E2E verdict and safety gate unit tests."""
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -87,7 +88,6 @@ class StockGuestVerdictTests(unittest.TestCase):
             guest.get = lambda path: b'{"radio_connected":null}'
             with self.assertRaisesRegex(RuntimeError, 'did not leave Wi-Fi picker'):
                 guest.sync_clippings()
-            import json
             verdict = json.loads((guest.out / 'blocked-result.json').read_text())
             self.assertEqual(verdict['status'], 'blocked_guest_wifi_input')
             self.assertEqual(verdict['stage'], 'PICSimLabWifi picker')
@@ -152,7 +152,6 @@ class StockGuestVerdictTests(unittest.TestCase):
             guest.get = lambda path: b'{"ready":true,"radio_connected":null}'
             with self.assertRaisesRegex(RuntimeError, 'Original Stock Sync failed'):
                 guest._wait_for_network_exchange(timeout_s=1.0)
-            import json
             report = json.loads((guest.out/'blocked-result.json').read_text())
             self.assertEqual(report['status'], 'guest_sync_failed')
             self.assertEqual(report['fixture_events'], 0)
@@ -169,7 +168,6 @@ class StockGuestVerdictTests(unittest.TestCase):
             guest.get = lambda path: b'{"ready":true,"radio_connected":null}'
             with self.assertRaisesRegex(RuntimeError, 'no KOSync or Clippings HTTP traffic'):
                 guest._wait_for_network_exchange(timeout_s=0.001)
-            import json
             report = json.loads((guest.out/'blocked-result.json').read_text())
             self.assertEqual(report['status'], 'blocked_guest_no_sync_traffic')
             self.assertEqual(report['stage'], 'Stock Wi-Fi connecting')
@@ -181,7 +179,6 @@ class StockGuestVerdictTests(unittest.TestCase):
             guest = StockClippingsGuest(
                 preview_port=8896, qmp_port=8897,
                 evidence=ledger_file, out=p / "screens")
-            import json
             ledger_file.write_text(json.dumps({
                 "requests": [
                     {"kind": "clippings", "status": 200},
@@ -204,6 +201,42 @@ class StockGuestVerdictTests(unittest.TestCase):
             }))
             self.assertEqual(guest._guest_sync_request_count(), 2)
             self.assertTrue(guest._guest_sync_request_seen())
+
+    def test_sync_retry_requires_guest_traffic_after_tap(self):
+        # Start with a complete first sync. Only the UI and preview are stubbed:
+        # the sync driver must sample and compare the actual ledger on each retry.
+        for fresh in (False, True):
+            with self.subTest(fresh=fresh), tempfile.TemporaryDirectory() as work:
+                p = Path(work)
+                guest = StockClippingsGuest(
+                    preview_port=8896, qmp_port=8897,
+                    evidence=p / "ledger.json", out=p / "screens")
+                guest.out.mkdir()
+                ledger = fixture_events()
+                guest.evidence.write_text(json.dumps(ledger))
+                taps = []
+                guest.open_more = lambda: None
+                guest.capture = lambda name: "test-sha"
+                guest.get = lambda path: b'{"ready":true}'
+                after_tap = "reader" if fresh else "sync_failed"
+                guest.screen_is = lambda name: name == (after_tap if taps else "sync")
+
+                def tap(where, label):
+                    taps.append(label)
+                    ledger["requests"].append({"kind": "health", "status": 200})
+                    if fresh:
+                        ledger["requests"].append(ledger["requests"][0].copy())
+                    guest.evidence.write_text(json.dumps(ledger))
+
+                guest.tap = tap
+                if fresh:
+                    guest.sync_clippings(retry=True)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "Original Stock Sync failed"):
+                        guest.sync_clippings(retry=True)
+                    report = json.loads((guest.out / "blocked-result.json").read_text())
+                    self.assertEqual(report["status"], "guest_sync_failed")
+                self.assertEqual(taps, ["Sync Progress"])
 
     def test_refuses_production_and_non_qemu_ports(self):
         with tempfile.TemporaryDirectory() as work:
